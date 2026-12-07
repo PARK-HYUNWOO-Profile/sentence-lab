@@ -65,8 +65,9 @@ class ResultIn(BaseModel):
     learner: str = Field(min_length=1, max_length=80)
     teacher: str = Field(default="", max_length=80)
     score: int = Field(ge=0, le=10)
-    level: str = Field(pattern="^(초급|중급|고급)$")
-    questions: list[dict[str, Any]] = Field(min_length=10, max_length=10)
+    level: str = Field(pattern="^(초급|중급|고급|개인 문장 분석)$")
+    questions: list[dict[str, Any]] = Field(min_length=1, max_length=10)
+    test_type: str = Field(default="level", pattern="^(level|personal)$")
 
 class FeedbackIn(BaseModel):
     teacher: str = Field(min_length=1, max_length=80)
@@ -81,29 +82,26 @@ def index():
 def health():
     return {"ok": True, "gpt_enabled": bool(os.getenv("OPENAI_API_KEY"))}
 
-def generate_with_gpt(difficulty: int, exclude: list[str]):
+def generate_with_gpt(difficulty: int, exclude: list[str], pattern: int | None = None):
     if not os.getenv("OPENAI_API_KEY") or OpenAI is None:
         return None
     try:
         client = OpenAI()
+        pattern_rule = f"The sentence MUST be exactly pattern {pattern}." if pattern else "Choose a pattern randomly from 1-5."
         response = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            temperature=0.9,
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=1.0,
             response_format={"type": "json_object"},
             messages=[
                 {"role":"system","content":(
-                    "You are an expert English grammar teacher. Generate exactly one natural English sentence "
-                    "whose main clause has exactly one intended traditional English sentence pattern, 1-5. "
-                    "Return JSON keys s (sentence), a (integer 1-5), d (difficulty 1-3), why (brief Korean explanation), "
-                    "parts (array of [exact phrase, grammatical label] for core constituents). Labels: S,V,O,C,IO,DO,OC,부사,부사구. "
-                    "Be careful: distinguish linking verbs and subject complements, ditransitive verbs, and object complements. "
-                    "Do not count optional adverbials as required complements. Keep grammar unambiguous. "
-                    "Difficulty 1 simple; 2 includes adverbs/longer phrases; 3 includes subordinate/introductory phrases or modifiers. "
-                    "Only output valid JSON."
+                    "You are an expert English grammar teacher. Generate exactly one natural, unambiguous English sentence "
+                    "with exactly one intended traditional sentence pattern (1-5). Return JSON keys s, a (integer 1-5), "
+                    "d (difficulty 1-3), why (brief Korean explanation), parts (array of [exact phrase, grammatical label]). "
+                    "Labels: S,V,O,C,IO,DO,OC,부사,부사구. Distinguish linking verbs, ditransitive verbs, and object complements. "
+                    "Do not count optional adverbials as required complements. Difficulty 1: short/simple; 2: modifiers/adverbs; "
+                    "3: longer phrases or introductory clauses. Only valid JSON."
                 )},
-                {"role":"user","content":f"Generate one new sentence. Difficulty {max(1,min(3,difficulty))}. Avoid these exact sentences: {exclude[-30:]}. Make the correct pattern random across 1-5. Return JSON only."}
-            ],
-        )
+                {"role":"user","content":f"{pattern_rule} Difficulty exactly {difficulty}. Avoid these sentences: {exclude[-60:]}. Create a genuinely new sentence, not a paraphrase. Return JSON only."}
+            ])
         data = json.loads(response.choices[0].message.content or "{}")
         if not isinstance(data.get("s"), str) or not 1 <= int(data.get("a", 0)) <= 5:
             return None
@@ -111,20 +109,51 @@ def generate_with_gpt(difficulty: int, exclude: list[str]):
         data["d"] = max(1, min(3, int(data.get("d", difficulty))))
         data["parts"] = data.get("parts", [])
         data["why"] = str(data.get("why", "문장 성분의 기능을 확인하세요."))
+        if pattern and data["a"] != pattern:
+            return None
         return data
     except Exception:
         return None
 
 @app.get("/api/question")
-def question(difficulty: int = Query(1, ge=1, le=3), exclude: str = ""):
-    excluded = [x for x in exclude.split("|") if x]
-    generated = generate_with_gpt(difficulty, excluded)
-    if generated and generated["s"] not in excluded:
+def question(difficulty: int = Query(1, ge=1, le=3), exclude: str = "", pattern: int | None = Query(None, ge=1, le=5)):
+    excluded = [x.strip() for x in exclude.split("||") if x.strip()]
+    generated = generate_with_gpt(difficulty, excluded, pattern)
+    if generated and generated["s"].strip().casefold() not in {x.casefold() for x in excluded}:
         return generated
-    candidates = [x for x in FALLBACK if x["d"] <= difficulty and x["s"] not in excluded]
+    candidates = [x for x in FALLBACK if x["s"].casefold() not in {v.casefold() for v in excluded}
+                  and (pattern is None or x["a"] == pattern)]
     if not candidates:
-        candidates = [x for x in FALLBACK if x["s"] not in excluded] or FALLBACK
-    return random.choice(candidates)
+        raise HTTPException(status_code=503, detail="새로운 문항을 만들 수 없습니다. 잠시 후 다시 시도해 주세요.")
+    candidates.sort(key=lambda x: abs(x["d"] - difficulty))
+    best_distance = abs(candidates[0]["d"] - difficulty)
+    best = [x for x in candidates if abs(x["d"] - difficulty) == best_distance]
+    return random.choice(best)
+
+@app.post("/api/analyze-sentence")
+def analyze_sentence(body: dict[str, str]):
+    sentence = (body.get("sentence") or "").strip()
+    if len(sentence) < 3 or len(sentence) > 300:
+        raise HTTPException(status_code=400, detail="문장은 3~300자 사이로 입력해 주세요.")
+    if not os.getenv("OPENAI_API_KEY") or OpenAI is None:
+        raise HTTPException(status_code=503, detail="직접 만든 문장 분석에는 OpenAI API 연결이 필요합니다. API 키를 등록한 뒤 이용해 주세요.")
+    try:
+        client = OpenAI()
+        response = client.chat.completions.create(
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0.2,
+            response_format={"type":"json_object"},
+            messages=[
+                {"role":"system","content":("You are a careful English syntax teacher. Analyze the MAIN CLAUSE of the user's English sentence using the traditional 1-5 sentence patterns. "
+                "If it is not a grammatical English sentence, is ambiguous, or does not fit one pattern confidently, set valid=false and explain. "
+                "Return JSON: valid(boolean), sentence, a(integer 1-5 or 0), why(Korean explanation), parts(array of [exact phrase,label]), correction(Korean suggestion). "
+                "Labels: S,V,O,C,IO,DO,OC,부사,부사구. Explain that adverbials are not required complements. Never invent words not in the sentence.")},
+                {"role":"user","content":sentence}
+            ])
+        data=json.loads(response.choices[0].message.content or "{}")
+        data["sentence"]=sentence
+        return data
+    except Exception as e:
+        raise HTTPException(status_code=502, detail="문장 분석 중 오류가 발생했습니다. 문장을 조금 바꾸어 다시 시도해 주세요.")
 
 @app.post("/api/results")
 def save_result(body: ResultIn):
