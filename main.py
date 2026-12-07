@@ -58,6 +58,9 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, teacher TEXT NOT NULL,
             learner TEXT NOT NULL, feedback TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(teacher, learner))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS feedback_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, teacher TEXT NOT NULL,
+            learner TEXT NOT NULL, feedback TEXT NOT NULL, created_at TEXT NOT NULL)""")
 init_db()
 
 class ResultIn(BaseModel):
@@ -135,25 +138,58 @@ def analyze_sentence(body: dict[str, str]):
     sentence = (body.get("sentence") or "").strip()
     if len(sentence) < 3 or len(sentence) > 300:
         raise HTTPException(status_code=400, detail="문장은 3~300자 사이로 입력해 주세요.")
+    if not any(ch.isalpha() for ch in sentence):
+        raise HTTPException(status_code=400, detail="영어 문장을 입력해 주세요.")
     if not os.getenv("OPENAI_API_KEY") or OpenAI is None:
-        raise HTTPException(status_code=503, detail="직접 만든 문장 분석에는 OpenAI API 연결이 필요합니다. API 키를 등록한 뒤 이용해 주세요.")
+        raise HTTPException(status_code=503, detail="문장 분석 AI가 연결되지 않았습니다. Render의 Environment에서 OPENAI_API_KEY를 등록하고 재배포해 주세요.")
     try:
         client = OpenAI()
         response = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0.2,
-            response_format={"type":"json_object"},
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0.1,
+            response_format={"type": "json_object"},
             messages=[
-                {"role":"system","content":("You are a careful English syntax teacher. Analyze the MAIN CLAUSE of the user's English sentence using the traditional 1-5 sentence patterns. "
-                "If it is not a grammatical English sentence, is ambiguous, or does not fit one pattern confidently, set valid=false and explain. "
-                "Return JSON: valid(boolean), sentence, a(integer 1-5 or 0), why(Korean explanation), parts(array of [exact phrase,label]), correction(Korean suggestion). "
-                "Labels: S,V,O,C,IO,DO,OC,부사,부사구. Explain that adverbials are not required complements. Never invent words not in the sentence.")},
-                {"role":"user","content":sentence}
-            ])
-        data=json.loads(response.choices[0].message.content or "{}")
-        data["sentence"]=sentence
-        return data
+                {"role": "system", "content": (
+                    "You are an expert English grammar teacher. Analyze the user's English sentence for an adult learner. "
+                    "Identify the MAIN independent clause and classify its traditional English sentence pattern from 1 to 5. "
+                    "Do not reject a normal grammatical sentence merely because it has modifiers, a subordinate clause, "
+                    "a tense auxiliary, a passive construction, or more than one possible interpretation. Choose the most "
+                    "natural main-clause analysis and mention any meaningful ambiguity in Korean. "
+                    "Set valid=false ONLY if the input is not English, is only a fragment with no recoverable main clause, "
+                    "or is too malformed to analyze. For a grammatical sentence, valid MUST be true. "
+                    "Return JSON keys: valid(boolean), a(integer 1-5 or 0), why(Korean explanation), "
+                    "parts(array of [exact phrase from sentence, grammatical label]), correction(Korean note), "
+                    "confidence(string: high/medium/low). Labels: S,V,O,C,IO,DO,OC,부사,부사구,조동사. "
+                    "Do not invent words. Keep the sentence's exact wording in parts. Distinguish linking verbs, "
+                    "ditransitive verbs, and object complements. Adverbials are not required complements."
+                )},
+                {"role": "user", "content": sentence}
+            ]
+        )
+        data = json.loads(response.choices[0].message.content or "{}")
+        valid = bool(data.get("valid"))
+        pattern = int(data.get("a", 0) or 0)
+        if valid and pattern not in (1, 2, 3, 4, 5):
+            raise ValueError("분석 결과에 문장 형식 번호가 없습니다.")
+        parts = data.get("parts", [])
+        if not isinstance(parts, list):
+            parts = []
+        cleaned_parts = []
+        for part in parts:
+            if isinstance(part, (list, tuple)) and len(part) >= 2:
+                cleaned_parts.append([str(part[0]), str(part[1])])
+        return {
+            "valid": valid, "sentence": sentence, "a": pattern if valid else 0,
+            "why": str(data.get("why") or "문장의 주절을 기준으로 분석했습니다."),
+            "parts": cleaned_parts,
+            "correction": str(data.get("correction") or ""),
+            "confidence": str(data.get("confidence") or "medium")
+        }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail="문장 분석 중 오류가 발생했습니다. 문장을 조금 바꾸어 다시 시도해 주세요.")
+        # Keep the API response useful without exposing credentials or provider internals.
+        print(f"Sentence analysis failed: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail="AI 분석 요청에 실패했습니다. API 키·결제 잔액·모델 설정을 확인한 뒤 다시 시도해 주세요.")
 
 @app.post("/api/results")
 def save_result(body: ResultIn):
@@ -189,10 +225,18 @@ def list_results(teacher: str = "", learner: str = ""):
 def save_feedback(body: FeedbackIn):
     now = datetime.now(timezone.utc).isoformat()
     with connect() as con:
+        con.execute("INSERT INTO feedback_history(teacher, learner, feedback, created_at) VALUES(?,?,?,?)",
+            (body.teacher, body.learner, body.feedback, now))
         con.execute("""INSERT INTO feedback(teacher, learner, feedback, updated_at) VALUES(?,?,?,?)
             ON CONFLICT(teacher, learner) DO UPDATE SET feedback=excluded.feedback, updated_at=excluded.updated_at""",
             (body.teacher, body.learner, body.feedback, now))
     return {"ok": True, "updated_at": now}
+
+@app.get("/api/feedback/history")
+def feedback_history(teacher: str, learner: str):
+    with connect() as con:
+        rows = con.execute("SELECT feedback, created_at FROM feedback_history WHERE teacher=? AND learner=? ORDER BY id DESC LIMIT 100", (teacher, learner)).fetchall()
+    return [dict(row) for row in rows]
 
 @app.get("/api/feedback")
 def get_feedback(teacher: str, learner: str):
